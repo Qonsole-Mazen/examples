@@ -364,22 +364,51 @@ def setup_logging():
     logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
 
+def show_error(msg: str):
+    """Message box that works even when there is no console (pythonw)."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk(); r.withdraw(); r.attributes("-topmost", True)
+        messagebox.showerror("Drive Sync", msg, parent=r)
+        r.destroy()
+    except Exception:
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "Drive Sync", 0x10)
+
+
 def main():
     setup_logging()
+    log.info("starting (python %s, data dir %s)", sys.version.split()[0], DATA_DIR)
+    threading.excepthook = lambda a: log.error(
+        "thread crashed", exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     if not single_instance():
+        show_error("Drive Sync is already running.\n"
+                   "Look for its icon next to the clock (it may be under the ^ arrow).")
         sys.exit(0)
     cfg = load_config()
     if not credentials_file().exists():
-        import tkinter.messagebox as mb
-        mb.showerror("Drive Sync", f"credentials.json not found.\nPut it in:\n{DATA_DIR}")
+        show_error(f"credentials.json not found.\nPut it next to this program or in:\n{DATA_DIR}")
         sys.exit(1)
     if not cfg["pairs"]:                    # first run -> setup window
+        log.info("first run: opening settings")
         if not open_settings(cfg, first_run=True):
+            log.info("settings cancelled")
             sys.exit(0)
     else:
         set_autostart(cfg.get("autostart", True))
+    log.info("tray started with %d folder(s)", len(cfg["pairs"]))
     TrayApp(cfg).run()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as e:
+        log.exception("fatal error")
+        show_error(f"Drive Sync stopped because of an error:\n\n{type(e).__name__}: {e}"
+                   f"\n\nDetails in:\n{LOG_FILE}")
+        sys.exit(1)
