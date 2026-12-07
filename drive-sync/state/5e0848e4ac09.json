@@ -1,0 +1,24 @@
+{
+ "drive_root": "D1",
+ "local_root": "/tmp/tmp_3_mv59k",
+ "files": {
+  "a2.txt": {
+   "id": "1",
+   "md5": "c81e728d9d4c2f636f067f89cc14862c",
+   "mtime": 1796676709.763635,
+   "size": 1
+  },
+  "a0.txt": {
+   "id": "2",
+   "md5": "cfcd208495d565ef66e7dff9f98764da",
+   "mtime": 1796676709.7635932,
+   "size": 1
+  },
+  "a1.txt": {
+   "id": "3",
+   "md5": "c4ca4238a0b923820dcc509a6f75849b",
+   "mtime": 1796676709.7636175,
+   "size": 1
+  }
+ }
+}
