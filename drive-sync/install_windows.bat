@@ -1,12 +1,17 @@
 @echo off
 cd /d "%~dp0"
-echo Installing requirements...
-python -m pip install -r requirements.txt || goto :err
+where uv >nul 2>nul || (
+  echo uv is not installed. Install it with:
+  echo   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  pause & exit /b 1
+)
+echo Installing requirements with uv...
+uv sync || goto :err
 echo Starting Drive Sync in the background...
-start "" pythonw "%~dp0drive_sync_tray.pyw"
+start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0drive_sync_tray.pyw"
 echo Done. Look for the icon next to the clock.
 pause
 exit /b 0
 :err
-echo Failed. Make sure Python is installed and added to PATH.
+echo Failed.
 pause

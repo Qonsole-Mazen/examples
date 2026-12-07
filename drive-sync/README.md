@@ -24,16 +24,16 @@
 بيانات البرنامج (الإعدادات والتوكن واللوج) بتتحفظ في `%APPDATA%\DriveSync`.
 
 ## الإعداد
-1. `pip install -r requirements.txt`
+1. `uv sync` (بيعمل `.venv` وينزّل كل المكتبات)
 2. من Google Cloud Console: فعّل **Google Drive API**، واعمل OAuth Client ID نوع **Desktop app**، ونزّل الملف باسم `credentials.json` جنب السكربت.
 3. ID الفولدر من لينكه: `drive.google.com/drive/folders/<ID>`
 
 ## التشغيل
 ```bash
 # مرة واحدة
-python drive_sync.py --local "D:/MyFiles" --drive-folder <ID>
+uv run drive_sync.py --local "D:/MyFiles" --drive-folder <ID>
 
 # كل دقيقة + مسح المحذوف
-python drive_sync.py --local "D:/MyFiles" --drive-folder <ID> --interval 60 --delete
+uv run drive_sync.py --local "D:/MyFiles" --drive-folder <ID> --interval 60 --delete
 ```
 أول مرة هيفتح المتصفح لتسجيل الدخول، وبعدها بيحفظ `token.json`.

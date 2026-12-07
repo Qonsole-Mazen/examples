@@ -9,8 +9,8 @@ Sync a local folder to a Google Drive folder (one-way: local -> Drive).
 - Runs once, or every N seconds with --interval.
 
 Usage:
-    python drive_sync.py --local "C:/MyFolder" --drive-folder <FOLDER_ID>
-    python drive_sync.py --local ./data --drive-folder <FOLDER_ID> --interval 60 --delete
+    uv run drive_sync.py --local "C:/MyFolder" --drive-folder <FOLDER_ID>
+    uv run drive_sync.py --local ./data --drive-folder <FOLDER_ID> --interval 60 --delete
 """
 import argparse
 import hashlib

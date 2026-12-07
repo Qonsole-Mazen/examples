@@ -3,3 +3,4 @@ token.json
 .sync_state_*.json
 config.json
 drive_sync.log*
+.venv/
