@@ -352,6 +352,12 @@ class TrayApp:
     def run(self):
         def setup(icon):
             icon.visible = True
+            log.info("tray icon shown")
+            try:
+                icon.notify(f"Running - syncing {len(self.cfg['pairs'])} folder(s).\n"
+                            "Icon is next to the clock (maybe under the ^ arrow).", APP_NAME)
+            except Exception:
+                pass
             self.start()
         self.icon.run(setup=setup)
 
