@@ -1,11 +1,12 @@
 """
 Drive Sync - system tray app for Windows.
 
-- Runs in the background (no console window) with an icon next to the clock.
-- Menu: Start / Stop / Pause-Resume / Sync now / Report / Settings / Start with Windows / Exit.
-- Shows how many files were uploaded and how many are left.
-- Settings saved in config.json next to this file.
+- First run: opens Settings to pick local folders and where each goes on Drive.
+- Syncs several folder pairs (local -> Drive) in the background.
+- Tray icon next to the clock: Start / Stop / Pause / Sync now / Report / Settings / Exit.
+- Starts with Windows (can be turned off).
 """
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -22,10 +23,26 @@ from drive_sync import DriveSync, get_service, log
 
 APP_NAME = "DriveSync"
 APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-CONFIG_FILE = APP_DIR / "config.json"
-LOG_FILE = APP_DIR / "drive_sync.log"
-DEFAULT_CONFIG = {"local": "", "drive_folder": "", "interval": 60,
-                  "delete": False, "autostart": True}
+# User data (config, token, state, log) lives in %APPDATA%\DriveSync on Windows
+DATA_DIR = Path(os.environ.get("APPDATA", APP_DIR)) / APP_NAME if os.name == "nt" else APP_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+(DATA_DIR / "state").mkdir(exist_ok=True)
+CONFIG_FILE = DATA_DIR / "config.json"
+LOG_FILE = DATA_DIR / "drive_sync.log"
+TOKEN_FILE = DATA_DIR / "token.json"
+DEFAULT_CONFIG = {"pairs": [], "interval": 60, "delete": False, "autostart": True}
+
+
+def credentials_file() -> Path:
+    for p in (DATA_DIR / "credentials.json", APP_DIR / "credentials.json",
+              Path(getattr(sys, "_MEIPASS", APP_DIR)) / "credentials.json"):
+        if p.exists():
+            return p
+    return DATA_DIR / "credentials.json"
+
+
+def drive_service():
+    return get_service(credentials_file(), TOKEN_FILE)
 
 
 # ---------------- config ----------------
@@ -33,6 +50,10 @@ def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
         cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+    # migrate the old single-folder config
+    if cfg.get("local") and cfg.get("drive_folder") and not cfg["pairs"]:
+        cfg["pairs"] = [{"local": cfg.pop("local"), "drive_id": cfg["drive_folder"],
+                         "drive_name": cfg.pop("drive_folder")}]
     return cfg
 
 
@@ -40,35 +61,9 @@ def save_config(cfg: dict):
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def ask_settings(cfg: dict) -> bool:
-    """Small Tk dialogs to choose the local folder and Drive folder ID."""
-    import tkinter as tk
-    from tkinter import filedialog, simpledialog, messagebox
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    local = filedialog.askdirectory(parent=root, title="Choose the local folder to sync",
-                                    initialdir=cfg.get("local") or str(Path.home()))
-    if not local:
-        root.destroy()
-        return False
-    drive = simpledialog.askstring(
-        "Drive folder", "Google Drive folder ID or link:",
-        initialvalue=cfg.get("drive_folder", ""), parent=root)
-    if not drive:
-        root.destroy()
-        return False
-    drive = drive.strip().rstrip("/").split("/")[-1].split("?")[0]
-    interval = simpledialog.askinteger(
-        "Interval", "Check for changes every N seconds:",
-        initialvalue=cfg.get("interval", 60), minvalue=10, parent=root)
-    delete = messagebox.askyesno(
-        "Deleted files", "Delete files from Drive (to Trash) when you delete them locally?",
-        parent=root)
-    root.destroy()
-    cfg.update(local=local, drive_folder=drive, interval=interval or 60, delete=delete)
-    save_config(cfg)
-    return True
+def state_file(pair) -> Path:
+    key = hashlib.sha1(f"{pair['local']}|{pair['drive_id']}".encode()).hexdigest()[:12]
+    return DATA_DIR / "state" / f"{key}.json"
 
 
 # ---------------- autostart (Windows registry) ----------------
@@ -105,6 +100,15 @@ def single_instance() -> bool:
     return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
 
+def open_settings(cfg, first_run=False) -> bool:
+    from settings_ui import SettingsWindow
+    if SettingsWindow(cfg, drive_service, first_run).open():
+        save_config(cfg)
+        set_autostart(cfg.get("autostart", True))
+        return True
+    return False
+
+
 # ---------------- icons ----------------
 COLORS = {"idle": (52, 168, 83), "syncing": (66, 133, 244),
           "paused": (251, 188, 5), "stopped": (128, 128, 128), "error": (234, 67, 53)}
@@ -127,41 +131,48 @@ def make_icon(state: str) -> Image.Image:
 
 # ---------------- app ----------------
 class TrayApp:
-    def __init__(self):
-        self.cfg = load_config()
+    def __init__(self, cfg):
+        self.cfg = cfg
         self.running = False
         self.pause_ev = threading.Event()   # set = paused
         self.stop_ev = threading.Event()    # set = stop requested
         self.wake_ev = threading.Event()    # set = sync now
         self.worker = None
+        self.settings_open = threading.Lock()
         self.state = "stopped"
-        self.stats = {}
+        self.pair_stats = {}                # pair index -> stats of the current pass
         self.totals = {"uploaded": 0, "updated": 0, "errors": 0}
-        self.last_sync = "—"
+        self.last_sync = "-"
         self.lock = threading.Lock()
         self.icon = pystray.Icon(APP_NAME, make_icon("stopped"), APP_NAME, self.build_menu())
 
-    # ----- status text -----
+    # ----- numbers -----
+    def agg(self, key) -> int:
+        return sum(s.get(key, 0) for s in self.pair_stats.values())
+
     def remaining(self) -> int:
-        s = self.stats
-        return max(s.get("total", 0) - s.get("done", 0), 0)
+        return max(self.agg("total") - self.agg("done"), 0)
 
     def status_line(self) -> str:
         labels = {"idle": "Up to date", "syncing": "Syncing", "paused": "Paused",
                   "stopped": "Stopped", "error": "Error"}
         txt = labels[self.state]
-        if self.state in ("syncing", "paused") and self.stats.get("total"):
-            txt += f" {self.stats['done']}/{self.stats['total']} (left {self.remaining()})"
+        if self.state in ("syncing", "paused") and self.agg("total"):
+            txt += f" {self.agg('done')}/{self.agg('total')} (left {self.remaining()})"
         return txt
 
     def report(self) -> str:
-        s = self.stats
-        return (f"Status: {self.status_line()}\n"
-                f"This pass: uploaded {s.get('uploaded', 0)}, updated {s.get('updated', 0)}, "
-                f"left {self.remaining()}, errors {s.get('errors', 0)}\n"
-                f"Since start: uploaded {self.totals['uploaded']}, "
-                f"updated {self.totals['updated']}, errors {self.totals['errors']}\n"
-                f"Last sync: {self.last_sync}")
+        lines = [f"Status: {self.status_line()}"]
+        for i, p in enumerate(self.cfg["pairs"]):
+            s = self.pair_stats.get(i, {})
+            left = max(s.get("total", 0) - s.get("done", 0), 0)
+            name = Path(p["local"]).name or p["local"]
+            lines.append(f"{name}: up {s.get('uploaded', 0)}, upd {s.get('updated', 0)}, "
+                         f"left {left}, err {s.get('errors', 0)}")
+        lines.append(f"Since start: up {self.totals['uploaded']}, "
+                     f"upd {self.totals['updated']}, err {self.totals['errors']}")
+        lines.append(f"Last sync: {self.last_sync}")
+        return "\n".join(lines)
 
     def refresh(self):
         self.icon.icon = make_icon(self.state)
@@ -173,22 +184,48 @@ class TrayApp:
         self.refresh()
 
     # ----- worker -----
-    def on_progress(self, stats):
-        self.stats = dict(stats)
-        if not self.pause_ev.is_set():
-            self.state = "syncing" if self.remaining() else self.state
-        self.refresh()
-
     def wait_if_paused(self):
         while self.pause_ev.is_set() and not self.stop_ev.is_set():
             time.sleep(0.5)
 
+    def one_pass(self, syncers):
+        # 1) cheap scan of all folders first, so "left" covers everything
+        self.pair_stats = {}
+        scans = {}
+        for i, s in syncers.items():
+            pending, seen = s.scan()
+            scans[i] = (pending, seen)
+            self.pair_stats[i] = {"total": len(pending), "done": 0}
+        if self.remaining():
+            self.set_state("syncing")
+        # 2) upload
+        errors = 0
+        for i, s in syncers.items():
+            if self.stop_ev.is_set():
+                break
+
+            def progress(stats, i=i):
+                self.pair_stats[i] = dict(stats)
+                self.refresh()
+
+            stats = s.run_once(progress, self.stop_ev.is_set, self.wait_if_paused, scans[i])
+            for k in self.totals:
+                self.totals[k] += stats.get(k, 0)
+            errors += stats["errors"]
+        self.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
+        return errors
+
     def worker_loop(self):
         try:
-            svc = get_service(APP_DIR / "credentials.json", APP_DIR / "token.json")
-            syncer = DriveSync(svc, Path(self.cfg["local"]).resolve(), self.cfg["drive_folder"],
-                               APP_DIR / f".sync_state_{self.cfg['drive_folder']}.json",
-                               self.cfg.get("delete", False))
+            svc = drive_service()
+            syncers = {}
+            for i, p in enumerate(self.cfg["pairs"]):
+                local = Path(p["local"])
+                if not local.is_dir():
+                    log.error("local folder not found: %s", local)
+                    continue
+                syncers[i] = DriveSync(svc, local.resolve(), p["drive_id"], state_file(p),
+                                       self.cfg.get("delete", False))
         except Exception as e:
             log.exception("startup failed")
             self.running = False
@@ -199,15 +236,9 @@ class TrayApp:
         while not self.stop_ev.is_set():
             if not self.pause_ev.is_set():
                 try:
-                    stats = syncer.run_once(self.on_progress, self.stop_ev.is_set,
-                                            self.wait_if_paused)
-                    for k in self.totals:
-                        self.totals[k] += stats.get(k, 0)
-                    self.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
-                    if stats["uploaded"] or stats["updated"]:
-                        log.info("pass done: %s", stats)
-                    if not self.stop_ev.is_set():
-                        self.set_state("error" if stats["errors"] else "idle")
+                    errors = self.one_pass(syncers)
+                    if not self.stop_ev.is_set() and not self.pause_ev.is_set():
+                        self.set_state("error" if errors else "idle")
                 except Exception:
                     log.exception("sync failed")
                     self.set_state("error")
@@ -219,13 +250,11 @@ class TrayApp:
     # ----- menu actions -----
     def start(self, *_):
         with self.lock:
-            if self.running:
+            if self.running or not self.cfg["pairs"]:
                 return
-            if not self.cfg.get("local") or not self.cfg.get("drive_folder"):
-                if not ask_settings(self.cfg):
-                    return
             self.stop_ev.clear()
             self.pause_ev.clear()
+            self.wake_ev.clear()
             self.running = True
             self.set_state("syncing")
             self.worker = threading.Thread(target=self.worker_loop, daemon=True)
@@ -255,17 +284,25 @@ class TrayApp:
             self.start()
 
     def show_report(self, *_):
-        self.icon.notify(self.report(), APP_NAME)
+        self.icon.notify(self.report()[:255], APP_NAME)
 
     def settings(self, *_):
+        if not self.settings_open.acquire(blocking=False):
+            return  # already open
+
         def run():
-            if ask_settings(self.cfg):
-                was_running = self.running
-                self.stop()
-                if self.worker:
-                    self.worker.join()
-                if was_running:
-                    self.start()
+            try:
+                if open_settings(self.cfg):
+                    was_running = self.running
+                    self.stop()
+                    if self.worker:
+                        self.worker.join()
+                    self.pair_stats = {}
+                    if was_running or self.cfg["pairs"]:
+                        self.start()
+                    self.refresh()
+            finally:
+                self.settings_open.release()
         threading.Thread(target=run, daemon=True).start()
 
     def toggle_autostart(self, *_):
@@ -274,9 +311,11 @@ class TrayApp:
         set_autostart(self.cfg["autostart"])
         self.refresh()
 
-    def open_folder(self, *_):
-        if self.cfg.get("local") and os.name == "nt":
-            os.startfile(self.cfg["local"])
+    def open_folders(self, *_):
+        if os.name == "nt":
+            for p in self.cfg["pairs"]:
+                if Path(p["local"]).is_dir():
+                    os.startfile(p["local"])
 
     def open_log(self, *_):
         if os.name == "nt" and LOG_FILE.exists():
@@ -290,9 +329,9 @@ class TrayApp:
         I = pystray.MenuItem
         return pystray.Menu(
             I(lambda _: self.status_line(), None, enabled=False),
-            I(lambda _: f"Uploaded {self.stats.get('uploaded', 0)} | "
-                        f"Updated {self.stats.get('updated', 0)} | Left {self.remaining()}",
-              None, enabled=False),
+            I(lambda _: f"Uploaded {self.agg('uploaded')} | Updated {self.agg('updated')} | "
+                        f"Left {self.remaining()}", None, enabled=False),
+            I(lambda _: f"Folders: {len(self.cfg['pairs'])}", None, enabled=False),
             pystray.Menu.SEPARATOR,
             I("Start", self.start, enabled=lambda _: not self.running),
             I("Stop", self.stop, enabled=lambda _: self.running),
@@ -301,7 +340,7 @@ class TrayApp:
             I("Sync now", self.sync_now),
             I("Report", self.show_report, default=True),  # also on double-click
             pystray.Menu.SEPARATOR,
-            I("Open local folder", self.open_folder),
+            I("Open local folders", self.open_folders),
             I("Open log", self.open_log),
             I("Settings...", self.settings),
             I("Start with Windows", self.toggle_autostart,
@@ -313,7 +352,6 @@ class TrayApp:
     def run(self):
         def setup(icon):
             icon.visible = True
-            set_autostart(self.cfg.get("autostart", True))
             self.start()
         self.icon.run(setup=setup)
 
@@ -326,8 +364,22 @@ def setup_logging():
     logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
 
-if __name__ == "__main__":
+def main():
     setup_logging()
     if not single_instance():
         sys.exit(0)
-    TrayApp().run()
+    cfg = load_config()
+    if not credentials_file().exists():
+        import tkinter.messagebox as mb
+        mb.showerror("Drive Sync", f"credentials.json not found.\nPut it in:\n{DATA_DIR}")
+        sys.exit(1)
+    if not cfg["pairs"]:                    # first run -> setup window
+        if not open_settings(cfg, first_run=True):
+            sys.exit(0)
+    else:
+        set_autostart(cfg.get("autostart", True))
+    TrayApp(cfg).run()
+
+
+if __name__ == "__main__":
+    main()

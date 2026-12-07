@@ -215,13 +215,15 @@ class DriveSync:
                 pending.append((rel, path))
         return pending, seen
 
-    def run_once(self, on_progress=None, should_stop=None, wait_if_paused=None):
+    def run_once(self, on_progress=None, should_stop=None, wait_if_paused=None,
+                 scan_result=None):
         """One sync pass. Hooks (all optional):
         on_progress(stats)  -> called after each file
         should_stop()       -> return True to abort the pass
         wait_if_paused()    -> blocks while paused
+        scan_result         -> (pending, seen) from an earlier scan(), to skip re-scanning
         """
-        pending, seen = self.scan()
+        pending, seen = scan_result or self.scan()
         stats = {"total": len(pending), "done": 0, "uploaded": 0,
                  "updated": 0, "skipped": 0, "errors": 0, "current": ""}
         if on_progress:
