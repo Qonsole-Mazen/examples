@@ -140,11 +140,11 @@ class DriveSync:
         rec = self.state.get(rel)
         # Fast path: unchanged since last sync
         if rec and rec["mtime"] == st.st_mtime and rec["size"] == st.st_size:
-            return
+            return "skipped"
         local_md5 = md5_of(path)
         if rec and rec["md5"] == local_md5:
             rec.update(mtime=st.st_mtime, size=st.st_size)
-            return
+            return "skipped"
 
         parent_rel = rel.rpartition("/")[0]
         parent_id = self._folder_id(parent_rel)
@@ -159,8 +159,9 @@ class DriveSync:
                     log.info("✔️  already on drive: %s", rel)
                     self.state[rel] = dict(id=file_id, md5=local_md5,
                                            mtime=st.st_mtime, size=st.st_size)
-                    return
+                    return "skipped"
 
+        action = "updated" if file_id else "uploaded"
         try:
             if file_id:
                 self._update(rel, path, file_id)
@@ -169,10 +170,12 @@ class DriveSync:
         except HttpError as e:
             if file_id and e.resp.status == 404:  # removed on Drive -> re-upload
                 file_id = self._upload_new(rel, path, parent_id)
+                action = "uploaded"
             else:
                 raise
         self.state[rel] = dict(id=file_id, md5=local_md5,
                                mtime=st.st_mtime, size=st.st_size)
+        return action
 
     def _handle_deleted(self, seen: set):
         for rel in list(self.state):
@@ -190,8 +193,10 @@ class DriveSync:
             del self.state[rel]
 
     # ----- main -----
-    def run_once(self):
-        seen = set()
+    def scan(self):
+        """Walk the local folder. Return (pending, seen):
+        pending = files that are new/changed since last sync (cheap: mtime+size)."""
+        pending, seen = [], set()
         for dirpath, dirnames, filenames in os.walk(self.local_root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for fn in filenames:
@@ -200,14 +205,48 @@ class DriveSync:
                 path = Path(dirpath) / fn
                 rel = path.relative_to(self.local_root).as_posix()
                 seen.add(rel)
+                rec = self.state.get(rel)
                 try:
-                    self._sync_file(rel, path)
-                except (OSError, HttpError) as e:
-                    log.error("❌ %s: %s", rel, e)
-                self._save_state()
-        self._handle_deleted(seen)
-        self._save_state()
+                    st = path.stat()
+                except OSError:
+                    continue
+                if rec and rec["mtime"] == st.st_mtime and rec["size"] == st.st_size:
+                    continue
+                pending.append((rel, path))
+        return pending, seen
 
+    def run_once(self, on_progress=None, should_stop=None, wait_if_paused=None):
+        """One sync pass. Hooks (all optional):
+        on_progress(stats)  -> called after each file
+        should_stop()       -> return True to abort the pass
+        wait_if_paused()    -> blocks while paused
+        """
+        pending, seen = self.scan()
+        stats = {"total": len(pending), "done": 0, "uploaded": 0,
+                 "updated": 0, "skipped": 0, "errors": 0, "current": ""}
+        if on_progress:
+            on_progress(stats)
+        for rel, path in pending:
+            if wait_if_paused:
+                wait_if_paused()
+            if should_stop and should_stop():
+                break
+            stats["current"] = rel
+            try:
+                action = self._sync_file(rel, path)
+                stats[action] += 1
+            except (OSError, HttpError) as e:
+                stats["errors"] += 1
+                log.error("❌ %s: %s", rel, e)
+            stats["done"] += 1
+            self._save_state()
+            if on_progress:
+                on_progress(stats)
+        else:
+            self._handle_deleted(seen)
+        stats["current"] = ""
+        self._save_state()
+        return stats
 
 def main():
     p = argparse.ArgumentParser(description="Sync local folder -> Google Drive folder")
