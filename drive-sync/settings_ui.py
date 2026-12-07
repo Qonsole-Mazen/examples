@@ -5,6 +5,8 @@ Settings window for Drive Sync (Tkinter, built into Python).
 - Drive folder picker: browse My Drive and Shared drives, create a new folder.
 - Interval, delete-on-Drive and start-with-Windows options.
 """
+import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from pathlib import Path
@@ -184,15 +186,45 @@ class SettingsWindow:
 
     # ----- helpers -----
     def service(self):
-        if self.svc is None:
-            self.root.config(cursor="watch"); self.root.update()
+        """Connect to Drive without freezing the window (sign-in happens in the browser)."""
+        if self.svc is not None:
+            return self.svc
+        result = {}
+
+        def work():
             try:
-                self.svc = self.get_service()  # first time: opens the browser to sign in
-            except Exception as e:
-                messagebox.showerror("Google sign-in", f"Could not connect to Google Drive:\n{e}",
-                                     parent=self.root)
-            finally:
-                self.root.config(cursor="")
+                result["svc"] = self.get_service()
+            except BaseException as e:
+                result["err"] = e
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Google sign-in")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        ttk.Label(dlg, padding=16, wraplength=360, text=(
+            "Sign in to Google in your browser and allow access.\n\n"
+            "If Google shows 'Access blocked', add your e-mail as a Test user "
+            "(or publish the app) in Google Cloud, then try again.")).pack()
+        cancelled = tk.BooleanVar(value=False)
+        ttk.Button(dlg, text="Cancel", command=lambda: cancelled.set(True)).pack(pady=(0, 12))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: cancelled.set(True))
+        dlg.grab_set()
+        while t.is_alive() and not cancelled.get():
+            self.root.update()
+            time.sleep(0.05)
+        dlg.destroy()
+
+        if cancelled.get():
+            return None
+        if "err" in result:
+            messagebox.showerror("Google sign-in",
+                                 f"Could not connect to Google Drive:\n{result['err']}",
+                                 parent=self.root)
+            return None
+        self.svc = result["svc"]
         return self.svc
 
     def refresh(self):

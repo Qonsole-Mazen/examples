@@ -36,7 +36,7 @@ log = logging.getLogger("drive_sync")
 
 
 # ---------- auth ----------
-def get_service(creds_file: Path, token_file: Path):
+def get_service(creds_file: Path, token_file: Path, login_timeout: int = 300):
     creds = None
     if token_file.exists():
         creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
@@ -45,7 +45,9 @@ def get_service(creds_file: Path, token_file: Path):
             creds.refresh(Request())
         else:
             flow = InstalledAppFlow.from_client_secrets_file(str(creds_file), SCOPES)
-            creds = flow.run_local_server(port=0)
+            creds = flow.run_local_server(port=0, timeout_seconds=login_timeout)
+            if not creds or not creds.valid:
+                raise RuntimeError("Google sign-in was not completed.")
         token_file.write_text(creds.to_json())
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
