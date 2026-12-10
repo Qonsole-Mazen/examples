@@ -1,6 +1,9 @@
-credentials.json
-token.json
+.data/
 .sync_state_*.json
-config.json
-drive_sync.log*
 .venv/
+__pycache__/
+config.json
+credentials.json
+drive_sync.log*
+state/
+token.json

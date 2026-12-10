@@ -1,6 +1,6 @@
 [project]
 name = "drive-sync"
-version = "1.0.0"
+version = "2.0.0"
 description = "Sync local folders to Google Drive, with a Windows tray app"
 requires-python = ">=3.10"
 dependencies = [
@@ -9,4 +9,6 @@ dependencies = [
     "google-auth-httplib2>=0.1",
     "pystray>=0.19",
     "Pillow>=10.0",
+    "watchdog>=4.0",
+    "Send2Trash>=1.8",
 ]
